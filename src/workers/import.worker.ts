@@ -5,8 +5,13 @@ import { BrowserService } from '../browser/browser.service';
 import { ExtractorFactory } from '../extractors/factory/extractor.factory';
 import { MailService } from '../mail/mail.service';
 import { JOB_COST } from '../common/types';
+import { withTimeout } from '../common/with-timeout';
 
 const AVISO_PCT = 80;
+const EXTRACT_TIMEOUT_MS = 3 * 60_000;
+// Rede de segurança para o resto do job (ex: Firestore pendurado). Tem de ser
+// maior do que a extracção + arranque e limpeza do browser.
+const JOB_TIMEOUT_MS = 8 * 60_000;
 
 @Injectable()
 export class ImportWorker {
@@ -24,13 +29,15 @@ export class ImportWorker {
   @Cron('*/3 * * * * *')
   async tick() {
     if (this.processing) return;
-    if (this.browser.availablePages() === 0) return;
 
     // Erros do Firestore (ex: ACCESS_TOKEN_EXPIRED) não podem derrubar o processo
     this.processing = true;
     try {
-      const job = await this.firebase.getNextPendingJob();
-      if (job) await this.processJob(job.id);
+      const job = await withTimeout(this.firebase.getNextPendingJob(), 30_000, 'ler fila de jobs');
+      if (job) {
+        await this.browser.ensureReady();
+        await withTimeout(this.processJob(job.id), JOB_TIMEOUT_MS, `job ${job.id}`);
+      }
     } catch (err: any) {
       this.logger.error(`Worker tick falhou: ${err.message}`);
     } finally {
@@ -48,6 +55,7 @@ export class ImportWorker {
     await this.firebase.updateJobStatus(jobId, 'processing');
 
     let page = null;
+    let extraccaoTerminou = true;
     try {
       // Verificar se a fonte é suportada
       const extractor = this.factory.getExtractor(job.url);
@@ -77,7 +85,10 @@ export class ImportWorker {
         ? plan.proxy_urls
         : undefined;
 
-      const resultado = await extractor.extract(job.url, page, { proxyUrls });
+      extraccaoTerminou = false;
+      const extraccao = extractor.extract(job.url, page, { proxyUrls })
+        .finally(() => { extraccaoTerminou = true; });
+      const resultado = await withTimeout(extraccao, EXTRACT_TIMEOUT_MS, 'extracção do produto');
 
       const duracao = Date.now() - startedAt;
       await this.firebase.completeJob(jobId, resultado, duracao);
@@ -116,7 +127,7 @@ export class ImportWorker {
       });
 
     } finally {
-      if (page) await this.browser.releasePage(page);
+      if (page) await this.browser.releasePage(page, !extraccaoTerminou);
     }
   }
 

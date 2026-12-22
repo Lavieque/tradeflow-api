@@ -2,10 +2,16 @@ import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/commo
 import { ConfigService } from '@nestjs/config';
 import { Browser, BrowserContext, Page } from 'playwright';
 import { chromium } from 'playwright-extra';
+import { withTimeout } from '../common/with-timeout';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 
 chromium.use(StealthPlugin());
+
+// Várias chamadas do Playwright (newPage, clearCookies, close) não têm timeout
+// próprio e ficam penduradas para sempre se o browser deixar de responder.
+const OP_TIMEOUT_MS = 10_000;
+const LAUNCH_TIMEOUT_MS = 90_000;
 
 interface PoolEntry {
   page: Page;
@@ -18,6 +24,7 @@ export class BrowserService implements OnModuleInit, OnModuleDestroy {
   private browser: Browser;
   private context: BrowserContext;
   private pool: PoolEntry[] = [];
+  private precisaReiniciar = false;
   private readonly POOL_SIZE = parseInt(process.env.BROWSER_POOL_SIZE ?? '3');
 
   constructor(private config: ConfigService) {}
@@ -75,6 +82,23 @@ export class BrowserService implements OnModuleInit, OnModuleDestroy {
     this.logger.log(`Browser pool ready (${this.POOL_SIZE} pages)`);
   }
 
+  // Garante um browser utilizável; reinicia-o se morreu ou deixou de responder.
+  // Só deve ser chamado sem páginas em uso.
+  async ensureReady(): Promise<void> {
+    if (!this.precisaReiniciar && this.pool.length > 0 && this.browser?.isConnected()) return;
+
+    this.logger.warn('Browser indisponível — a reiniciar');
+    this.precisaReiniciar = true;
+    const antigo = this.browser;
+    this.pool = [];
+    if (antigo) {
+      await withTimeout(antigo.close(), OP_TIMEOUT_MS, 'fechar browser')
+        .catch(err => this.logger.warn(err.message));
+    }
+    await withTimeout(this.launch(), LAUNCH_TIMEOUT_MS, 'arrancar browser');
+    this.precisaReiniciar = false;
+  }
+
   async acquirePage(): Promise<Page> {
     const MAX_WAIT_MS = 30_000;
     const POLL_MS = 200;
@@ -85,9 +109,17 @@ export class BrowserService implements OnModuleInit, OnModuleDestroy {
       if (entry) {
         entry.inUse = true;
         // Rodar user agent a cada uso
-        await entry.page.setExtraHTTPHeaders({
-          'User-Agent': this.randomUserAgent(),
-        });
+        try {
+          await withTimeout(
+            entry.page.setExtraHTTPHeaders({ 'User-Agent': this.randomUserAgent() }),
+            OP_TIMEOUT_MS,
+            'preparar página',
+          );
+        } catch (err) {
+          entry.inUse = false;
+          this.precisaReiniciar = true;
+          throw err;
+        }
         return entry.page;
       }
       await this.sleep(POLL_MS);
@@ -97,20 +129,26 @@ export class BrowserService implements OnModuleInit, OnModuleDestroy {
     throw new Error('Browser pool exhausted — no page available');
   }
 
-  async releasePage(page: Page): Promise<void> {
+  // descartar: a página ainda pode ter uma extracção a correr (timeout), não reutilizar
+  async releasePage(page: Page, descartar = false): Promise<void> {
     const entry = this.pool.find(e => e.page === page);
     if (!entry) return;
 
     try {
+      if (descartar) throw new Error('página descartada');
       // Limpar estado da página para o próximo uso
-      await page.goto('about:blank');
-      await page.context().clearCookies();
+      await page.goto('about:blank', { timeout: OP_TIMEOUT_MS });
+      await withTimeout(page.context().clearCookies(), OP_TIMEOUT_MS, 'limpar cookies');
     } catch {
       // Se a página estiver corrompida, substituir por nova
       try {
-        await entry.page.close();
-        entry.page = await this.context.newPage();
-      } catch { /* ignorar */ }
+        await withTimeout(entry.page.close(), OP_TIMEOUT_MS, 'fechar página');
+        entry.page = await withTimeout(this.context.newPage(), OP_TIMEOUT_MS, 'criar página');
+        await withTimeout(this.context.clearCookies(), OP_TIMEOUT_MS, 'limpar cookies');
+      } catch (err: any) {
+        this.logger.error(`Browser não responde: ${err.message}`);
+        this.precisaReiniciar = true;
+      }
     }
 
     entry.inUse = false;
@@ -133,7 +171,9 @@ export class BrowserService implements OnModuleInit, OnModuleDestroy {
           return { name: name.trim(), value: rest.join('=').trim(), domain: `.${domain}`, path: '/' };
         }).filter(c => c.name && c.value);
       }
-      if (cookies.length > 0) await page.context().addCookies(cookies);
+      if (cookies.length > 0) {
+        await withTimeout(page.context().addCookies(cookies), OP_TIMEOUT_MS, 'injectar cookies');
+      }
     } catch (err) {
       this.logger.warn(`Failed to inject cookies for ${domain}: ${err}`);
     }
