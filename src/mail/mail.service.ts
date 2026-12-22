@@ -62,7 +62,7 @@ export class MailService {
     await this.send(dados.email, tpl.boasVindas(this.base, dados), 'Boas-vindas');
   }
 
-  async enviarCancelamento(dados: { nome: string; email: string }) {
+  async enviarCancelamento(dados: { nome: string; email: string; ate?: Date }) {
     await this.send(dados.email, tpl.cancelamento(this.base, dados), 'Cancelamento');
   }
 

@@ -32,6 +32,7 @@ export interface Account {
   stripe_customer_id?: string;      // customer id no Stripe
   stripe_subscription_id?: string;  // subscription id (planos mensais)
   renovacao_em: FirebaseFirestore.Timestamp;
+  cancela_em?: FirebaseFirestore.Timestamp; // subscrição cancelada: mantém plano e créditos até esta data
   criado_em: FirebaseFirestore.Timestamp;
 }
 

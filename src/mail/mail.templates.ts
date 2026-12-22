@@ -172,15 +172,20 @@ export function boasVindas(b: EmailBase, d: { nome: string; plano: string; licen
   };
 }
 
-export function cancelamento(b: EmailBase, d: { nome: string }): Email {
+export function cancelamento(b: EmailBase, d: { nome: string; ate?: Date }): Email {
+  const ate = d.ate
+    ? d.ate.toLocaleDateString('pt-PT', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Europe/Lisbon' })
+    : null;
   return {
     subject: 'A tua subscrição TradeFlow foi cancelada',
     html: layout(b, {
       titulo: 'Subscrição cancelada',
-      preheader: 'O acesso à API foi suspenso.',
+      preheader: ate ? `Manténs o acesso até ${ate}.` : 'O acesso à API foi suspenso.',
       corpo:
         p(`Olá ${forte(d.nome)},`) +
-        p('A tua subscrição foi cancelada e o acesso à API foi suspenso.') +
+        (ate
+          ? p(`A tua subscrição foi cancelada. Manténs o plano e os créditos que te restam até ${forte(ate)}. A partir dessa data, o acesso à API é suspenso.`)
+          : p('A tua subscrição foi cancelada e o acesso à API foi suspenso.')) +
         p(`Se foi engano ou queres reativar, responde a este email ou escolhe um novo plano.`) +
         botao(`${b.appUrl.replace(/\/$/, '')}/#precos`, 'Ver planos'),
     }),

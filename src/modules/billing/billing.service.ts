@@ -45,6 +45,29 @@ export class BillingService {
     }
   }
 
+  // Subscrições canceladas com período pago a decorrer: suspende quando cancela_em passar
+  @Cron('0 * * * *') // de hora a hora
+  async expirarCancelamentos() {
+    const accounts = await this.firebase.listAccounts();
+    const agora = Date.now();
+
+    for (const account of accounts) {
+      const cancelaEm = (account.cancela_em as any)?.seconds;
+      if (!cancelaEm || cancelaEm * 1000 > agora) continue;
+      if (account.billing_status === 'suspended' || account.billing_status === 'cancelled') continue;
+
+      this.logger.log(`Período pago terminou após cancelamento: ${account.email}`);
+      await this.firebase.updateAccount(account.id, {
+        billing_status: 'suspended',
+        plano_id: 'trial',
+        creditos_limite: 20,
+        cancela_em: admin.firestore.FieldValue.delete(),
+      } as any);
+      await this.firebase.deactivateWhatsapp(account.id);
+      await this.mail.enviarCancelamento({ nome: account.nome, email: account.email });
+    }
+  }
+
   private async notifyStores(accountId: string): Promise<void> {
     const secret = this.config.get<string>('CALLBACK_SECRET');
     const stores = await this.firebase.listStoresByAccount(accountId);

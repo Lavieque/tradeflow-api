@@ -266,6 +266,7 @@ export class StripeService implements OnModuleInit {
         whatsapp_ativo: cfg.whatsapp,
         whatsapp_numeros_max: cfg.whatsapp_numeros_max,
         renovacao_em: renovacao,
+        cancela_em: admin.firestore.FieldValue.delete() as any,
         ...(stripeCustomerId ? { stripe_customer_id: stripeCustomerId } : {}),
         ...(stripeSubscriptionId ? { stripe_subscription_id: stripeSubscriptionId } : {}),
       });
@@ -316,6 +317,7 @@ export class StripeService implements OnModuleInit {
       stripe_subscription_id: subscription.id,
       stripe_customer_id: subscription.customer as string,
       renovacao_em: admin.firestore.Timestamp.fromMillis(periodEnd * 1000),
+      ...(subscription.cancel_at_period_end ? {} : { cancela_em: admin.firestore.FieldValue.delete() as any }),
     });
   }
 
@@ -326,7 +328,7 @@ export class StripeService implements OnModuleInit {
     return Number.isInteger(end) ? end : Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
   }
 
-  // Upgrade/downgrade de plano via portal
+  // Upgrade/downgrade de plano via portal, ou cancelamento agendado/revertido
   private async onSubscriptionUpdated(subscription: Stripe.Subscription): Promise<void> {
     if (subscription.status !== 'active') return;
 
@@ -338,10 +340,28 @@ export class StripeService implements OnModuleInit {
     const cfg = this.priceMap[priceId];
     if (!cfg || cfg.tipo !== 'mensal') return;
 
-    this.logger.log(`Subscription updated — account: ${accountId}, plano: ${cfg.plano_id}`);
+    const account = await this.firebase.getAccount(accountId);
+    if (!account) return;
 
     const periodEnd = this.getPeriodEnd(subscription);
-    const account = await this.firebase.getAccount(accountId);
+    const cancelAt = subscription.cancel_at_period_end
+      ? periodEnd
+      : (subscription.cancel_at ?? null);
+
+    // Cancelamento agendado: mantém plano e créditos até ao fim do período
+    const cancelamento = cancelAt
+      ? { cancela_em: admin.firestore.Timestamp.fromMillis(cancelAt * 1000) }
+      : { cancela_em: admin.firestore.FieldValue.delete() as any };
+
+    // Mesmo plano (ex.: cancelamento agendado, metadata) — não mexer nos créditos
+    if (account.plano_id === cfg.plano_id) {
+      this.logger.log(`Subscription updated — account: ${accountId}, cancela_em: ${cancelAt ?? '-'}`);
+      await this.firebase.updateAccount(accountId, cancelamento as any);
+      return;
+    }
+
+    this.logger.log(`Subscription updated — account: ${accountId}, plano: ${cfg.plano_id}`);
+
     await this.firebase.updateAccount(accountId, {
       plano_id: cfg.plano_id as any,
       billing_status: 'active',
@@ -350,29 +370,57 @@ export class StripeService implements OnModuleInit {
       whatsapp_ativo: cfg.whatsapp,
       whatsapp_numeros_max: cfg.whatsapp_numeros_max,
       renovacao_em: admin.firestore.Timestamp.fromMillis(periodEnd * 1000),
+      ...cancelamento,
     });
-    if (account) {
-      this.mail.enviarMudancaPlano({ nome: account.nome, email: account.email, plano: cfg.plano_id! });
-    }
+    this.mail.enviarMudancaPlano({ nome: account.nome, email: account.email, plano: cfg.plano_id! });
   }
 
-  // Subscrição cancelada
+  // Subscrição terminada. Se o período pago ainda não acabou (ex.: cancelada
+  // de imediato no portal), mantém plano e créditos até lá; o BillingService
+  // suspende a conta quando cancela_em passar.
   private async onSubscriptionCancelled(subscription: Stripe.Subscription): Promise<void> {
     const accountId = subscription.metadata?.account_id
       ?? (await this.getAccountByCustomer(subscription.customer as string));
     if (!accountId) return;
 
-    this.logger.log(`Subscription cancelled — account: ${accountId}`);
     const account = await this.firebase.getAccount(accountId);
+    if (!account) return;
+
+    // Só a subscrição actual conta (evita que uma subscrição antiga suspenda a conta)
+    if (account.stripe_subscription_id && account.stripe_subscription_id !== subscription.id) {
+      this.logger.log(`Subscription ${subscription.id} terminada mas não é a actual — account: ${accountId}`);
+      return;
+    }
+
+    // Já suspensa pelo BillingService (cancela_em passou antes deste webhook)
+    if (account.billing_status === 'suspended') return;
+
+    const porFaltaPagamento =(account.billing_status as string) === 'past_due'
+      || (subscription as any).cancellation_details?.reason === 'payment_failed';
+    // Sem fallback de +30 dias aqui: sem data conhecida, usa a renovação guardada
+    const end = (subscription as any).current_period_end
+      ?? (subscription.items.data[0] as any)?.current_period_end;
+    const fimPeriodoMs = Number.isInteger(end)
+      ? end * 1000
+      : ((account.renovacao_em as any)?.seconds ?? 0) * 1000;
+
+    if (!porFaltaPagamento && fimPeriodoMs > Date.now()) {
+      const cancelaEm = admin.firestore.Timestamp.fromMillis(fimPeriodoMs);
+      this.logger.log(`Subscription cancelled — account: ${accountId}, acesso até ${cancelaEm.toDate().toISOString()}`);
+      await this.firebase.updateAccount(accountId, { cancela_em: cancelaEm } as any);
+      this.mail.enviarCancelamento({ nome: account.nome, email: account.email, ate: cancelaEm.toDate() });
+      return;
+    }
+
+    this.logger.log(`Subscription cancelled — account: ${accountId}`);
     await this.firebase.updateAccount(accountId, {
       billing_status: 'suspended',
       plano_id: 'trial',
       creditos_limite: 20,
+      cancela_em: admin.firestore.FieldValue.delete(),
     } as any);
     await this.firebase.deactivateWhatsapp(accountId);
-    if (account) {
-      this.mail.enviarCancelamento({ nome: account.nome, email: account.email });
-    }
+    this.mail.enviarCancelamento({ nome: account.nome, email: account.email });
   }
 
   async cancelSubscription(accountId: string): Promise<void> {
